@@ -47,6 +47,27 @@ interface AuthRequestDetails extends WebRequestDetails {
   isProxy?: boolean;
 }
 
+interface BlockingAuthResponse {
+  authCredentials?: ProxyCredentials;
+  cancel?: boolean;
+}
+
+interface StoredProxyAuth {
+  credentials: ProxyCredentials;
+  host: string;
+  port: number;
+}
+
+interface FirefoxAuthRequiredEvent {
+  addListener(
+    listener: (
+      details: AuthRequestDetails,
+    ) => BlockingAuthResponse | Promise<BlockingAuthResponse>,
+    filter: { urls: string[] },
+    extraInfoSpec: ['blocking'],
+  ): void;
+}
+
 interface FirefoxProxyApi {
   onError: {
     addListener(listener: (error: { message: string }) => void): void;
@@ -76,7 +97,7 @@ const IP_CHECK_SITE_URL = 'https://ipleak.net/';
 
 let activeSettings: ProxySettings = DEFAULT_SETTINGS;
 let settingsReady: Promise<void> | undefined;
-const authCredentialsByRequestId = new Map<string, ProxyCredentials>();
+const authCredentialsByRequestId = new Map<string, StoredProxyAuth>();
 const attemptedProxyAuthRequestIds = new Set<string>();
 
 export default defineBackground(() => {
@@ -96,11 +117,11 @@ export default defineBackground(() => {
     console.warn('Container Session Proxy error:', error.message);
   });
 
-  browser.webRequest.onAuthRequired.addListener(
-    handleProxyAuthRequired,
-    ALL_URLS_FILTER,
-    ['blocking'],
-  );
+  const authRequiredEvent = browser.webRequest
+    .onAuthRequired as unknown as FirefoxAuthRequiredEvent;
+  authRequiredEvent.addListener(handleProxyAuthRequired, ALL_URLS_FILTER, [
+    'blocking',
+  ]);
   browser.webRequest.onCompleted.addListener(cleanAuthState, ALL_URLS_FILTER);
   browser.webRequest.onErrorOccurred.addListener(
     cleanAuthState,
@@ -150,7 +171,7 @@ async function handleProxyRequest(
   try {
     const parsedProxy = buildProxy({ cookieStoreId });
 
-    rememberAuthCredentials(details.requestId, parsedProxy.credentials);
+    rememberAuthCredentials(details.requestId, parsedProxy);
 
     return [parsedProxy.info, null];
   } catch (error) {
@@ -171,14 +192,21 @@ function shouldUseDirectConnection(
   );
 }
 
-function handleProxyAuthRequired(details: AuthRequestDetails) {
+async function handleProxyAuthRequired(
+  details: AuthRequestDetails,
+): Promise<BlockingAuthResponse> {
   if (!details.isProxy) {
     return {};
   }
 
+  await settingsReady;
+
+  const storedAuth = authCredentialsByRequestId.get(details.requestId);
   const credentials =
-    authCredentialsByRequestId.get(details.requestId) ||
-    getFallbackCredentials(details);
+    storedAuth &&
+    matchesProxyChallenger(details.challenger, storedAuth.host, storedAuth.port)
+      ? storedAuth.credentials
+      : await getFallbackCredentials(details);
 
   if (!credentials) {
     return {};
@@ -205,27 +233,76 @@ function cleanAuthState(details: WebRequestDetails): void {
 
 function rememberAuthCredentials(
   requestId: string,
-  credentials: ProxyCredentials | undefined,
+  parsedProxy: ParsedProxy,
 ): void {
-  if (!credentials) {
+  if (
+    !parsedProxy.credentials ||
+    !parsedProxy.info.host ||
+    typeof parsedProxy.info.port !== 'number'
+  ) {
     return;
   }
 
-  authCredentialsByRequestId.set(requestId, credentials);
+  authCredentialsByRequestId.set(requestId, {
+    credentials: parsedProxy.credentials,
+    host: parsedProxy.info.host,
+    port: parsedProxy.info.port,
+  });
 }
 
-function getFallbackCredentials(
+async function getFallbackCredentials(
   details: AuthRequestDetails,
-): ProxyCredentials | undefined {
+): Promise<ProxyCredentials | undefined> {
   if (!activeSettings.enabled) {
     return undefined;
   }
 
+  const cookieStoreId = await resolveRequestCookieStoreId(details);
+
+  if (shouldUseDirectConnection(cookieStoreId, details.url)) {
+    return undefined;
+  }
+
   try {
-    return buildProxy(details).credentials;
+    const parsedProxy = buildProxy({ cookieStoreId });
+
+    if (parsedProxy.info.type === 'socks' || !parsedProxy.credentials) {
+      return undefined;
+    }
+
+    if (
+      !matchesProxyChallenger(
+        details.challenger,
+        parsedProxy.info.host,
+        parsedProxy.info.port,
+      )
+    ) {
+      return undefined;
+    }
+
+    return parsedProxy.credentials;
   } catch {
     return undefined;
   }
+}
+
+function matchesProxyChallenger(
+  challenger: AuthRequestDetails['challenger'],
+  host: string | undefined,
+  port: number | undefined,
+): boolean {
+  if (!challenger?.host || typeof challenger.port !== 'number') {
+    return false;
+  }
+
+  if (!host || typeof port !== 'number') {
+    return false;
+  }
+
+  return (
+    normalizeHostname(challenger.host) === normalizeHostname(host) &&
+    challenger.port === port
+  );
 }
 
 function buildProxy(

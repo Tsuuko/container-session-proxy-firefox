@@ -656,6 +656,10 @@ function parseIpv4Octets(hostname: string): number[] | undefined {
 function isPrivateIpv4Octets(octets: number[]): boolean {
   const [a, b] = octets;
 
+  if (a === undefined || b === undefined) {
+    return false;
+  }
+
   return (
     a === 0 ||
     a === 10 ||

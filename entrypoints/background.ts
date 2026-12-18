@@ -53,6 +53,7 @@ interface BlockingAuthResponse {
 }
 
 interface StoredProxyAuth {
+  createdAt: number;
   credentials: ProxyCredentials;
   host: string;
   port: number;
@@ -95,6 +96,8 @@ const BLOCKED_PROXY: ProxyInfoShape = {
 };
 const ALL_URLS_FILTER = { urls: ['<all_urls>'] };
 const IP_CHECK_SITE_URL = 'https://ipleak.net/';
+const AUTH_CACHE_TTL_MS = 2 * 60 * 1000;
+const MAX_AUTH_CACHE_SIZE = 500;
 
 let activeSettings: ProxySettings = DEFAULT_SETTINGS;
 let settingsReady: Promise<void> | undefined;
@@ -219,7 +222,7 @@ async function handleProxyAuthRequired(
 
   await settingsReady;
 
-  const storedAuth = authCredentialsByRequestId.get(details.requestId);
+  const storedAuth = getStoredAuthCredentials(details.requestId);
   const credentials =
     storedAuth &&
     matchesProxyChallenger(details.challenger, storedAuth.host, storedAuth.port)
@@ -234,7 +237,7 @@ async function handleProxyAuthRequired(
     return { cancel: true };
   }
 
-  attemptedProxyAuthRequestIds.add(details.requestId);
+  rememberAttemptedProxyAuth(details.requestId);
 
   return {
     authCredentials: {
@@ -253,6 +256,10 @@ function rememberAuthCredentials(
   requestId: string,
   parsedProxy: ParsedProxy,
 ): void {
+  if (parsedProxy.info.type !== 'http' && parsedProxy.info.type !== 'https') {
+    return;
+  }
+
   if (
     !parsedProxy.credentials ||
     !parsedProxy.info.host ||
@@ -261,11 +268,69 @@ function rememberAuthCredentials(
     return;
   }
 
+  const now = Date.now();
+  pruneAuthCache(now);
+  authCredentialsByRequestId.delete(requestId);
   authCredentialsByRequestId.set(requestId, {
+    createdAt: now,
     credentials: parsedProxy.credentials,
     host: parsedProxy.info.host,
     port: parsedProxy.info.port,
   });
+}
+
+function getStoredAuthCredentials(
+  requestId: string,
+): StoredProxyAuth | undefined {
+  const storedAuth = authCredentialsByRequestId.get(requestId);
+
+  if (!storedAuth) {
+    return undefined;
+  }
+
+  if (Date.now() - storedAuth.createdAt > AUTH_CACHE_TTL_MS) {
+    authCredentialsByRequestId.delete(requestId);
+    return undefined;
+  }
+
+  return storedAuth;
+}
+
+function rememberAttemptedProxyAuth(requestId: string): void {
+  attemptedProxyAuthRequestIds.delete(requestId);
+  attemptedProxyAuthRequestIds.add(requestId);
+
+  while (attemptedProxyAuthRequestIds.size > MAX_AUTH_CACHE_SIZE) {
+    const oldest = attemptedProxyAuthRequestIds.values().next().value;
+
+    if (oldest === undefined) {
+      break;
+    }
+
+    attemptedProxyAuthRequestIds.delete(oldest);
+  }
+}
+
+function pruneAuthCache(now: number): void {
+  for (const [requestId, entry] of authCredentialsByRequestId) {
+    if (now - entry.createdAt > AUTH_CACHE_TTL_MS) {
+      authCredentialsByRequestId.delete(requestId);
+      attemptedProxyAuthRequestIds.delete(requestId);
+    } else {
+      break;
+    }
+  }
+
+  while (authCredentialsByRequestId.size >= MAX_AUTH_CACHE_SIZE) {
+    const oldest = authCredentialsByRequestId.keys().next().value;
+
+    if (oldest === undefined) {
+      break;
+    }
+
+    authCredentialsByRequestId.delete(oldest);
+    attemptedProxyAuthRequestIds.delete(oldest);
+  }
 }
 
 async function getFallbackCredentials(

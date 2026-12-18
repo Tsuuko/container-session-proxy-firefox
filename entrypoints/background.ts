@@ -86,6 +86,7 @@ const DIRECT_PROXY_RESULT: Array<ProxyInfoShape | null> = [
   { type: 'direct' },
   null,
 ];
+const PASSTHROUGH_PROXY_RESULT: ProxyInfoShape = { type: 'direct' };
 const BLOCKED_PROXY: ProxyInfoShape = {
   failoverTimeout: 1,
   host: '127.0.0.1',
@@ -167,6 +168,11 @@ async function handleProxyRequest(
 ): Promise<ProxyInfoShape | Array<ProxyInfoShape | null>> {
   await settingsReady;
   cleanAuthState(details);
+
+  if (!activeSettings.enabled) {
+    return PASSTHROUGH_PROXY_RESULT;
+  }
+
   const cookieStoreId = await resolveRequestCookieStoreId(details);
 
   if (shouldUseDirectConnection(cookieStoreId, details.url)) {

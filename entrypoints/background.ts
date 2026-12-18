@@ -47,6 +47,28 @@ interface AuthRequestDetails extends WebRequestDetails {
   isProxy?: boolean;
 }
 
+interface BlockingAuthResponse {
+  authCredentials?: ProxyCredentials;
+  cancel?: boolean;
+}
+
+interface StoredProxyAuth {
+  createdAt: number;
+  credentials: ProxyCredentials;
+  host: string;
+  port: number;
+}
+
+interface FirefoxAuthRequiredEvent {
+  addListener(
+    listener: (
+      details: AuthRequestDetails,
+    ) => BlockingAuthResponse | Promise<BlockingAuthResponse>,
+    filter: { urls: string[] },
+    extraInfoSpec: ['blocking'],
+  ): void;
+}
+
 interface FirefoxProxyApi {
   onError: {
     addListener(listener: (error: { message: string }) => void): void;
@@ -65,6 +87,7 @@ const DIRECT_PROXY_RESULT: Array<ProxyInfoShape | null> = [
   { type: 'direct' },
   null,
 ];
+const PASSTHROUGH_PROXY_RESULT: ProxyInfoShape = { type: 'direct' };
 const BLOCKED_PROXY: ProxyInfoShape = {
   failoverTimeout: 1,
   host: '127.0.0.1',
@@ -73,10 +96,13 @@ const BLOCKED_PROXY: ProxyInfoShape = {
 };
 const ALL_URLS_FILTER = { urls: ['<all_urls>'] };
 const IP_CHECK_SITE_URL = 'https://ipleak.net/';
+const AUTH_CACHE_TTL_MS = 2 * 60 * 1000;
+const MAX_AUTH_CACHE_SIZE = 500;
 
 let activeSettings: ProxySettings = DEFAULT_SETTINGS;
 let settingsReady: Promise<void> | undefined;
-const authCredentialsByRequestId = new Map<string, ProxyCredentials>();
+let settingsMutationQueue: Promise<void> = Promise.resolve();
+const authCredentialsByRequestId = new Map<string, StoredProxyAuth>();
 const attemptedProxyAuthRequestIds = new Set<string>();
 
 export default defineBackground(() => {
@@ -89,6 +115,7 @@ export default defineBackground(() => {
     }
 
     activeSettings = normalizeSettings(changes[STORAGE_KEY].newValue);
+    void applyPrivacySettings(activeSettings);
   });
 
   proxyApi.onRequest.addListener(handleProxyRequest, ALL_URLS_FILTER);
@@ -96,10 +123,14 @@ export default defineBackground(() => {
     console.warn('Container Session Proxy error:', error.message);
   });
 
-  browser.webRequest.onAuthRequired.addListener(
-    handleProxyAuthRequired,
+  const authRequiredEvent = browser.webRequest
+    .onAuthRequired as unknown as FirefoxAuthRequiredEvent;
+  authRequiredEvent.addListener(handleProxyAuthRequired, ALL_URLS_FILTER, [
+    'blocking',
+  ]);
+  browser.webRequest.onBeforeRedirect.addListener(
+    cleanAuthState,
     ALL_URLS_FILTER,
-    ['blocking'],
   );
   browser.webRequest.onCompleted.addListener(cleanAuthState, ALL_URLS_FILTER);
   browser.webRequest.onErrorOccurred.addListener(
@@ -133,7 +164,13 @@ export default defineBackground(() => {
 });
 
 async function refreshSettings(): Promise<void> {
-  activeSettings = await loadSettings();
+  try {
+    activeSettings = await loadSettings();
+  } catch (error) {
+    console.warn('Failed to load settings:', getErrorMessage(error));
+    activeSettings = DEFAULT_SETTINGS;
+  }
+
   await applyPrivacySettings(activeSettings);
 }
 
@@ -141,6 +178,12 @@ async function handleProxyRequest(
   details: WebRequestDetails,
 ): Promise<ProxyInfoShape | Array<ProxyInfoShape | null>> {
   await settingsReady;
+  cleanAuthState(details);
+
+  if (!activeSettings.enabled) {
+    return PASSTHROUGH_PROXY_RESULT;
+  }
+
   const cookieStoreId = await resolveRequestCookieStoreId(details);
 
   if (shouldUseDirectConnection(cookieStoreId, details.url)) {
@@ -150,7 +193,7 @@ async function handleProxyRequest(
   try {
     const parsedProxy = buildProxy({ cookieStoreId });
 
-    rememberAuthCredentials(details.requestId, parsedProxy.credentials);
+    rememberAuthCredentials(details.requestId, parsedProxy);
 
     return [parsedProxy.info, null];
   } catch (error) {
@@ -171,14 +214,21 @@ function shouldUseDirectConnection(
   );
 }
 
-function handleProxyAuthRequired(details: AuthRequestDetails) {
+async function handleProxyAuthRequired(
+  details: AuthRequestDetails,
+): Promise<BlockingAuthResponse> {
   if (!details.isProxy) {
     return {};
   }
 
+  await settingsReady;
+
+  const storedAuth = getStoredAuthCredentials(details.requestId);
   const credentials =
-    authCredentialsByRequestId.get(details.requestId) ||
-    getFallbackCredentials(details);
+    storedAuth &&
+    matchesProxyChallenger(details.challenger, storedAuth.host, storedAuth.port)
+      ? storedAuth.credentials
+      : await getFallbackCredentials(details);
 
   if (!credentials) {
     return {};
@@ -188,7 +238,7 @@ function handleProxyAuthRequired(details: AuthRequestDetails) {
     return { cancel: true };
   }
 
-  attemptedProxyAuthRequestIds.add(details.requestId);
+  rememberAttemptedProxyAuth(details.requestId);
 
   return {
     authCredentials: {
@@ -205,27 +255,138 @@ function cleanAuthState(details: WebRequestDetails): void {
 
 function rememberAuthCredentials(
   requestId: string,
-  credentials: ProxyCredentials | undefined,
+  parsedProxy: ParsedProxy,
 ): void {
-  if (!credentials) {
+  if (parsedProxy.info.type !== 'http' && parsedProxy.info.type !== 'https') {
     return;
   }
 
-  authCredentialsByRequestId.set(requestId, credentials);
+  if (
+    !parsedProxy.credentials ||
+    !parsedProxy.info.host ||
+    typeof parsedProxy.info.port !== 'number'
+  ) {
+    return;
+  }
+
+  const now = Date.now();
+  pruneAuthCache(now);
+  authCredentialsByRequestId.delete(requestId);
+  authCredentialsByRequestId.set(requestId, {
+    createdAt: now,
+    credentials: parsedProxy.credentials,
+    host: parsedProxy.info.host,
+    port: parsedProxy.info.port,
+  });
 }
 
-function getFallbackCredentials(
+function getStoredAuthCredentials(
+  requestId: string,
+): StoredProxyAuth | undefined {
+  const storedAuth = authCredentialsByRequestId.get(requestId);
+
+  if (!storedAuth) {
+    return undefined;
+  }
+
+  if (Date.now() - storedAuth.createdAt > AUTH_CACHE_TTL_MS) {
+    authCredentialsByRequestId.delete(requestId);
+    return undefined;
+  }
+
+  return storedAuth;
+}
+
+function rememberAttemptedProxyAuth(requestId: string): void {
+  attemptedProxyAuthRequestIds.delete(requestId);
+  attemptedProxyAuthRequestIds.add(requestId);
+
+  while (attemptedProxyAuthRequestIds.size > MAX_AUTH_CACHE_SIZE) {
+    const oldest = attemptedProxyAuthRequestIds.values().next().value;
+
+    if (oldest === undefined) {
+      break;
+    }
+
+    attemptedProxyAuthRequestIds.delete(oldest);
+  }
+}
+
+function pruneAuthCache(now: number): void {
+  for (const [requestId, entry] of authCredentialsByRequestId) {
+    if (now - entry.createdAt > AUTH_CACHE_TTL_MS) {
+      authCredentialsByRequestId.delete(requestId);
+      attemptedProxyAuthRequestIds.delete(requestId);
+    } else {
+      break;
+    }
+  }
+
+  while (authCredentialsByRequestId.size >= MAX_AUTH_CACHE_SIZE) {
+    const oldest = authCredentialsByRequestId.keys().next().value;
+
+    if (oldest === undefined) {
+      break;
+    }
+
+    authCredentialsByRequestId.delete(oldest);
+    attemptedProxyAuthRequestIds.delete(oldest);
+  }
+}
+
+async function getFallbackCredentials(
   details: AuthRequestDetails,
-): ProxyCredentials | undefined {
+): Promise<ProxyCredentials | undefined> {
   if (!activeSettings.enabled) {
     return undefined;
   }
 
+  const cookieStoreId = await resolveRequestCookieStoreId(details);
+
+  if (shouldUseDirectConnection(cookieStoreId, details.url)) {
+    return undefined;
+  }
+
   try {
-    return buildProxy(details).credentials;
+    const parsedProxy = buildProxy({ cookieStoreId });
+
+    if (parsedProxy.info.type === 'socks' || !parsedProxy.credentials) {
+      return undefined;
+    }
+
+    if (
+      !matchesProxyChallenger(
+        details.challenger,
+        parsedProxy.info.host,
+        parsedProxy.info.port,
+      )
+    ) {
+      return undefined;
+    }
+
+    return parsedProxy.credentials;
   } catch {
     return undefined;
   }
+}
+
+function matchesProxyChallenger(
+  challenger: AuthRequestDetails['challenger'],
+  host: string | undefined,
+  port: number | undefined,
+): boolean {
+  if (!challenger?.host || typeof challenger.port !== 'number') {
+    return false;
+  }
+
+  if (!host || typeof port !== 'number') {
+    return false;
+  }
+
+  return (
+    normalizeHostname(challenger.host) === normalizeHostname(host) &&
+    challenger.port === port
+  );
 }
 
 function buildProxy(
@@ -267,24 +428,28 @@ async function getStatus(): Promise<StatusResponse> {
 async function updateSettings(
   settings: ProxySettings,
 ): Promise<StatusResponse> {
-  const nextSettings = normalizeSettings(settings);
+  return enqueueSettingsMutation(async () => {
+    await settingsReady;
 
-  if (nextSettings.enabled) {
-    const validationError = validateProxySettings(nextSettings);
+    const nextSettings = normalizeSettings(settings);
 
-    if (validationError) {
-      const status = await getStatus();
-      status.configError = validationError;
+    if (nextSettings.enabled) {
+      const validationError = validateProxySettings(nextSettings);
 
-      return status;
+      if (validationError) {
+        const status = await getStatus();
+        status.configError = validationError;
+
+        return status;
+      }
     }
-  }
 
-  activeSettings = nextSettings;
-  await saveSettings(activeSettings);
-  await applyPrivacySettings(activeSettings);
+    activeSettings = nextSettings;
+    await saveSettings(activeSettings);
+    await applyPrivacySettings(activeSettings);
 
-  return getStatus();
+    return getStatus();
+  });
 }
 
 function validateProxySettings(settings: ProxySettings): string | undefined {
@@ -297,16 +462,28 @@ function validateProxySettings(settings: ProxySettings): string | undefined {
 }
 
 async function randomizeHashSalt(): Promise<RandomizeHashResponse> {
-  await settingsReady;
+  return enqueueSettingsMutation(async () => {
+    await settingsReady;
 
-  const hashSalt = createRandomSalt();
-  activeSettings = normalizeSettings({
-    ...activeSettings,
-    hashSalt,
+    const hashSalt = createRandomSalt();
+    activeSettings = normalizeSettings({
+      ...activeSettings,
+      hashSalt,
+    });
+    await saveSettings(activeSettings);
+
+    return { hashSalt };
   });
-  await saveSettings(activeSettings);
+}
 
-  return { hashSalt };
+function enqueueSettingsMutation<T>(task: () => Promise<T>): Promise<T> {
+  const next = settingsMutationQueue.then(task);
+  settingsMutationQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+
+  return next;
 }
 
 async function applyPrivacySettings(settings: ProxySettings): Promise<void> {
@@ -327,12 +504,19 @@ async function applyPrivacySettings(settings: ProxySettings): Promise<void> {
     return;
   }
 
-  if (settings.disableWebRtc) {
-    await peerConnectionEnabled.set({ value: false });
-    return;
-  }
+  try {
+    if (settings.disableWebRtc) {
+      await peerConnectionEnabled.set({ value: false });
+      return;
+    }
 
-  await peerConnectionEnabled.clear({});
+    await peerConnectionEnabled.clear({});
+  } catch (error) {
+    console.warn(
+      'Failed to apply WebRTC privacy setting:',
+      getErrorMessage(error),
+    );
+  }
 }
 
 async function openIpCheckSite(): Promise<void> {
@@ -430,18 +614,26 @@ function normalizeHostname(hostname: string): string {
 }
 
 function isLocalHostname(hostname: string): boolean {
+  const normalized = hostname.replace(/\.+$/u, '');
+
   return (
-    hostname === 'localhost' ||
-    hostname.endsWith('.localhost') ||
-    hostname.endsWith('.local')
+    normalized === 'localhost' ||
+    normalized.endsWith('.localhost') ||
+    normalized.endsWith('.local')
   );
 }
 
 function isPrivateIpv4(hostname: string): boolean {
+  const octets = parseIpv4Octets(hostname);
+
+  return octets ? isPrivateIpv4Octets(octets) : false;
+}
+
+function parseIpv4Octets(hostname: string): number[] | undefined {
   const parts = hostname.split('.');
 
   if (parts.length !== 4) {
-    return false;
+    return undefined;
   }
 
   const octets = parts.map((part) => Number(part));
@@ -455,9 +647,13 @@ function isPrivateIpv4(hostname: string): boolean {
         String(octet) !== parts[index],
     )
   ) {
-    return false;
+    return undefined;
   }
 
+  return octets;
+}
+
+function isPrivateIpv4Octets(octets: number[]): boolean {
   const [a, b] = octets;
 
   return (
@@ -472,27 +668,106 @@ function isPrivateIpv4(hostname: string): boolean {
 }
 
 function isPrivateIpv6(hostname: string): boolean {
-  if (!hostname.includes(':')) {
+  const hextets = parseIpv6Hextets(hostname);
+
+  if (!hextets) {
     return false;
   }
 
-  if (hostname === '::1' || hostname === '0:0:0:0:0:0:0:1') {
+  const isAllZeroPrefix = hextets.slice(0, 7).every((value) => value === 0);
+
+  if (isAllZeroPrefix && (hextets[7] === 0 || hextets[7] === 1)) {
     return true;
   }
 
-  const firstHextet = hostname.split(':').find(Boolean);
+  if (
+    hextets.slice(0, 5).every((value) => value === 0) &&
+    hextets[5] === 0xffff
+  ) {
+    const octets = [
+      (hextets[6] >> 8) & 0xff,
+      hextets[6] & 0xff,
+      (hextets[7] >> 8) & 0xff,
+      hextets[7] & 0xff,
+    ];
 
-  if (!firstHextet) {
-    return false;
+    return isPrivateIpv4Octets(octets);
   }
 
-  const firstValue = Number.parseInt(firstHextet, 16);
-
-  if (!Number.isInteger(firstValue)) {
-    return false;
-  }
+  const firstValue = hextets[0];
 
   return (firstValue & 0xfe00) === 0xfc00 || (firstValue & 0xffc0) === 0xfe80;
+}
+
+function parseIpv6Hextets(hostname: string): number[] | undefined {
+  if (!hostname.includes(':')) {
+    return undefined;
+  }
+
+  const halves = hostname.split('::');
+
+  if (halves.length > 2) {
+    return undefined;
+  }
+
+  const left = parseIpv6Side(halves[0], halves.length === 1);
+
+  if (!left) {
+    return undefined;
+  }
+
+  if (halves.length === 1) {
+    return left.length === 8 ? left : undefined;
+  }
+
+  const right = parseIpv6Side(halves[1], true);
+
+  if (!right) {
+    return undefined;
+  }
+
+  const missingCount = 8 - (left.length + right.length);
+
+  if (missingCount < 1) {
+    return undefined;
+  }
+
+  return [...left, ...Array<number>(missingCount).fill(0), ...right];
+}
+
+function parseIpv6Side(
+  side: string,
+  allowIpv4Tail: boolean,
+): number[] | undefined {
+  if (!side) {
+    return [];
+  }
+
+  const parts = side.split(':');
+  const values: number[] = [];
+
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+
+    if (allowIpv4Tail && index === parts.length - 1 && part.includes('.')) {
+      const octets = parseIpv4Octets(part);
+
+      if (!octets) {
+        return undefined;
+      }
+
+      values.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      continue;
+    }
+
+    if (!/^[0-9a-f]{1,4}$/u.test(part)) {
+      return undefined;
+    }
+
+    values.push(Number.parseInt(part, 16));
+  }
+
+  return values;
 }
 
 function getErrorMessage(error: unknown): string {

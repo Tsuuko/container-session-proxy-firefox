@@ -176,7 +176,10 @@ function renderSessionTemplate(
     sessionTemplateReplacements,
   );
 
-  return sanitizeSessionTokenPart(rendered).slice(0, 64) || replacements.hash;
+  return (
+    sanitizeSessionTokenPart(rendered).slice(0, 64).replace(/_+$/gu, '') ||
+    replacements.hash
+  );
 }
 
 function replaceTemplateVariables(
@@ -352,13 +355,11 @@ function sanitizeSlugPart(value: string): string {
 }
 
 function sanitizeSessionTokenPart(value: string): string {
-  return (
-    value
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_]+/gu, '_')
-      .replace(/^_+|_+$/gu, '') || 'default'
-  );
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/gu, '_')
+    .replace(/^_+|_+$/gu, '');
 }
 
 function migrateLegacySessionPrefix(value: unknown): string {

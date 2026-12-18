@@ -84,8 +84,9 @@ elements.sessionTemplate.addEventListener('input', () => {
       return;
     }
 
+    const includeInputs = element === elements.enabled && element.checked;
     setMessage('Applying...', 'muted');
-    queueSettingsAction(saveControlSettings);
+    queueSettingsAction(() => saveControlSettings(includeInputs));
   });
 });
 
@@ -142,7 +143,10 @@ async function saveCurrentSettings(): Promise<void> {
       type: 'save-settings',
     });
 
-    renderStatus(status, { syncToggles: pendingActionCount === 1 });
+    renderStatus(status, {
+      syncToggles: pendingActionCount === 1 || Boolean(status.configError),
+      updateInputs: !status.configError,
+    });
 
     if (status.configError) {
       setMessage(status.configError, 'error');
@@ -157,16 +161,16 @@ async function saveCurrentSettings(): Promise<void> {
   }
 }
 
-async function saveControlSettings(): Promise<void> {
+async function saveControlSettings(includeInputs: boolean): Promise<void> {
   try {
     const status = await sendMessage<StatusResponse>({
-      settings: collectControlSettings(),
+      settings: includeInputs ? collectSettings() : collectControlSettings(),
       type: 'save-settings',
     });
 
     renderStatus(status, {
       syncToggles: pendingActionCount === 1 || Boolean(status.configError),
-      updateInputs: false,
+      updateInputs: includeInputs && !status.configError,
     });
 
     if (status.configError) {

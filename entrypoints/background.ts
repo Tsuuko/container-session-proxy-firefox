@@ -101,6 +101,7 @@ const MAX_AUTH_CACHE_SIZE = 500;
 
 let activeSettings: ProxySettings = DEFAULT_SETTINGS;
 let settingsReady: Promise<void> | undefined;
+let settingsMutationQueue: Promise<void> = Promise.resolve();
 const authCredentialsByRequestId = new Map<string, StoredProxyAuth>();
 const attemptedProxyAuthRequestIds = new Set<string>();
 
@@ -427,24 +428,28 @@ async function getStatus(): Promise<StatusResponse> {
 async function updateSettings(
   settings: ProxySettings,
 ): Promise<StatusResponse> {
-  const nextSettings = normalizeSettings(settings);
+  return enqueueSettingsMutation(async () => {
+    await settingsReady;
 
-  if (nextSettings.enabled) {
-    const validationError = validateProxySettings(nextSettings);
+    const nextSettings = normalizeSettings(settings);
 
-    if (validationError) {
-      const status = await getStatus();
-      status.configError = validationError;
+    if (nextSettings.enabled) {
+      const validationError = validateProxySettings(nextSettings);
 
-      return status;
+      if (validationError) {
+        const status = await getStatus();
+        status.configError = validationError;
+
+        return status;
+      }
     }
-  }
 
-  activeSettings = nextSettings;
-  await saveSettings(activeSettings);
-  await applyPrivacySettings(activeSettings);
+    activeSettings = nextSettings;
+    await saveSettings(activeSettings);
+    await applyPrivacySettings(activeSettings);
 
-  return getStatus();
+    return getStatus();
+  });
 }
 
 function validateProxySettings(settings: ProxySettings): string | undefined {
@@ -457,16 +462,28 @@ function validateProxySettings(settings: ProxySettings): string | undefined {
 }
 
 async function randomizeHashSalt(): Promise<RandomizeHashResponse> {
-  await settingsReady;
+  return enqueueSettingsMutation(async () => {
+    await settingsReady;
 
-  const hashSalt = createRandomSalt();
-  activeSettings = normalizeSettings({
-    ...activeSettings,
-    hashSalt,
+    const hashSalt = createRandomSalt();
+    activeSettings = normalizeSettings({
+      ...activeSettings,
+      hashSalt,
+    });
+    await saveSettings(activeSettings);
+
+    return { hashSalt };
   });
-  await saveSettings(activeSettings);
+}
 
-  return { hashSalt };
+function enqueueSettingsMutation<T>(task: () => Promise<T>): Promise<T> {
+  const next = settingsMutationQueue.then(task);
+  settingsMutationQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+
+  return next;
 }
 
 async function applyPrivacySettings(settings: ProxySettings): Promise<void> {

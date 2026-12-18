@@ -58,13 +58,15 @@ elements.appVersion.textContent = appVersion;
 let currentCookieStoreId = DEFAULT_COOKIE_STORE_ID;
 let currentHashSalt = DEFAULT_SETTINGS.hashSalt;
 let savedSettings = DEFAULT_SETTINGS;
-let autoSaveTask: Promise<void> = Promise.resolve();
+let isInitialized = false;
+let settingsActionQueue: Promise<void> = Promise.resolve();
+let pendingActionCount = 0;
 
 void initialize();
 
 elements.settingsForm.addEventListener('submit', (event) => {
   event.preventDefault();
-  void saveCurrentSettings();
+  queueSettingsAction(saveCurrentSettings);
 });
 
 elements.sessionTemplate.addEventListener('input', () => {
@@ -78,7 +80,12 @@ elements.sessionTemplate.addEventListener('input', () => {
   elements.enabled,
 ].forEach((element) => {
   element.addEventListener('change', () => {
-    queueControlSettingsSave();
+    if (!isInitialized) {
+      return;
+    }
+
+    setMessage('Applying...', 'muted');
+    queueSettingsAction(saveControlSettings);
   });
 });
 
@@ -87,12 +94,12 @@ elements.openIpCheck.addEventListener('click', () => {
 });
 
 elements.randomizeHash.addEventListener('click', () => {
-  void randomizeHash();
+  queueSettingsAction(randomizeHash);
 });
 
 async function initialize(): Promise<void> {
   setMessage('Loading...', 'muted');
-  setBusy(true);
+  setControlsDisabled(true);
 
   try {
     const status = await sendMessage<StatusResponse>({ type: 'get-status' });
@@ -101,11 +108,28 @@ async function initialize(): Promise<void> {
       status.configError || '',
       status.configError ? 'error' : 'muted',
     );
+    isInitialized = true;
+    setControlsDisabled(false);
   } catch (error) {
     setMessage(getErrorMessage(error), 'error');
-  } finally {
-    setBusy(false);
   }
+}
+
+function queueSettingsAction(action: () => Promise<void>): void {
+  if (!isInitialized) {
+    return;
+  }
+
+  pendingActionCount += 1;
+  settingsActionQueue = settingsActionQueue
+    .catch(() => undefined)
+    .then(async () => {
+      try {
+        await action();
+      } finally {
+        pendingActionCount -= 1;
+      }
+    });
 }
 
 async function saveCurrentSettings(): Promise<void> {
@@ -113,14 +137,12 @@ async function saveCurrentSettings(): Promise<void> {
   setMessage('Saving...', 'muted');
 
   try {
-    await autoSaveTask;
-
     const status = await sendMessage<StatusResponse>({
       settings: collectSettings(),
       type: 'save-settings',
     });
 
-    renderStatus(status);
+    renderStatus(status, { syncToggles: pendingActionCount === 1 });
 
     if (status.configError) {
       setMessage(status.configError, 'error');
@@ -135,12 +157,6 @@ async function saveCurrentSettings(): Promise<void> {
   }
 }
 
-function queueControlSettingsSave(): void {
-  setMessage('Applying...', 'muted');
-
-  autoSaveTask = autoSaveTask.catch(() => undefined).then(saveControlSettings);
-}
-
 async function saveControlSettings(): Promise<void> {
   try {
     const status = await sendMessage<StatusResponse>({
@@ -148,7 +164,10 @@ async function saveControlSettings(): Promise<void> {
       type: 'save-settings',
     });
 
-    renderStatus(status, { updateInputs: false });
+    renderStatus(status, {
+      syncToggles: pendingActionCount === 1 || Boolean(status.configError),
+      updateInputs: false,
+    });
 
     if (status.configError) {
       setMessage(status.configError, 'error');
@@ -162,7 +181,7 @@ async function saveControlSettings(): Promise<void> {
 }
 
 async function randomizeHash(): Promise<void> {
-  elements.randomizeHash.disabled = true;
+  setBusy(true);
   setMessage('Randomizing hash...', 'muted');
 
   try {
@@ -180,7 +199,7 @@ async function randomizeHash(): Promise<void> {
   } catch (error) {
     setMessage(getErrorMessage(error), 'error');
   } finally {
-    elements.randomizeHash.disabled = false;
+    setBusy(false);
   }
 }
 
@@ -198,18 +217,21 @@ async function openIpCheckSite(): Promise<void> {
 
 function renderStatus(
   status: StatusResponse,
-  options: { updateInputs?: boolean } = {},
+  options: { syncToggles?: boolean; updateInputs?: boolean } = {},
 ): void {
   const settings = normalizeSettings(status.settings || DEFAULT_SETTINGS);
+  const syncToggles = options.syncToggles ?? true;
   const updateInputs = options.updateInputs ?? true;
   savedSettings = settings;
   currentCookieStoreId = status.cookieStoreId;
   currentHashSalt = settings.hashSalt;
 
-  elements.enabled.checked = settings.enabled;
-  elements.bypassLocal.checked = settings.bypassLocal;
-  elements.directNonContainer.checked = settings.directNonContainer;
-  elements.disableWebRtc.checked = settings.disableWebRtc;
+  if (syncToggles) {
+    elements.enabled.checked = settings.enabled;
+    elements.bypassLocal.checked = settings.bypassLocal;
+    elements.directNonContainer.checked = settings.directNonContainer;
+    elements.disableWebRtc.checked = settings.disableWebRtc;
+  }
 
   if (updateInputs) {
     elements.proxyUrlTemplate.value = settings.proxyUrlTemplate;
@@ -264,6 +286,16 @@ function collectControlSettings(): ProxySettings {
 function setBusy(isBusy: boolean): void {
   elements.save.disabled = isBusy;
   elements.randomizeHash.disabled = isBusy;
+}
+
+function setControlsDisabled(isDisabled: boolean): void {
+  setBusy(isDisabled);
+  elements.enabled.disabled = isDisabled;
+  elements.bypassLocal.disabled = isDisabled;
+  elements.directNonContainer.disabled = isDisabled;
+  elements.disableWebRtc.disabled = isDisabled;
+  elements.proxyUrlTemplate.disabled = isDisabled;
+  elements.sessionTemplate.disabled = isDisabled;
 }
 
 function setMessage(

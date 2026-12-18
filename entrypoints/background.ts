@@ -122,6 +122,10 @@ export default defineBackground(() => {
   authRequiredEvent.addListener(handleProxyAuthRequired, ALL_URLS_FILTER, [
     'blocking',
   ]);
+  browser.webRequest.onBeforeRedirect.addListener(
+    cleanAuthState,
+    ALL_URLS_FILTER,
+  );
   browser.webRequest.onCompleted.addListener(cleanAuthState, ALL_URLS_FILTER);
   browser.webRequest.onErrorOccurred.addListener(
     cleanAuthState,
@@ -162,6 +166,7 @@ async function handleProxyRequest(
   details: WebRequestDetails,
 ): Promise<ProxyInfoShape | Array<ProxyInfoShape | null>> {
   await settingsReady;
+  cleanAuthState(details);
   const cookieStoreId = await resolveRequestCookieStoreId(details);
 
   if (shouldUseDirectConnection(cookieStoreId, details.url)) {

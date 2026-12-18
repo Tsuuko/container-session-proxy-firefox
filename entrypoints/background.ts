@@ -532,18 +532,26 @@ function normalizeHostname(hostname: string): string {
 }
 
 function isLocalHostname(hostname: string): boolean {
+  const normalized = hostname.replace(/\.+$/u, '');
+
   return (
-    hostname === 'localhost' ||
-    hostname.endsWith('.localhost') ||
-    hostname.endsWith('.local')
+    normalized === 'localhost' ||
+    normalized.endsWith('.localhost') ||
+    normalized.endsWith('.local')
   );
 }
 
 function isPrivateIpv4(hostname: string): boolean {
+  const octets = parseIpv4Octets(hostname);
+
+  return octets ? isPrivateIpv4Octets(octets) : false;
+}
+
+function parseIpv4Octets(hostname: string): number[] | undefined {
   const parts = hostname.split('.');
 
   if (parts.length !== 4) {
-    return false;
+    return undefined;
   }
 
   const octets = parts.map((part) => Number(part));
@@ -557,9 +565,13 @@ function isPrivateIpv4(hostname: string): boolean {
         String(octet) !== parts[index],
     )
   ) {
-    return false;
+    return undefined;
   }
 
+  return octets;
+}
+
+function isPrivateIpv4Octets(octets: number[]): boolean {
   const [a, b] = octets;
 
   return (
@@ -574,27 +586,106 @@ function isPrivateIpv4(hostname: string): boolean {
 }
 
 function isPrivateIpv6(hostname: string): boolean {
-  if (!hostname.includes(':')) {
+  const hextets = parseIpv6Hextets(hostname);
+
+  if (!hextets) {
     return false;
   }
 
-  if (hostname === '::1' || hostname === '0:0:0:0:0:0:0:1') {
+  const isAllZeroPrefix = hextets.slice(0, 7).every((value) => value === 0);
+
+  if (isAllZeroPrefix && (hextets[7] === 0 || hextets[7] === 1)) {
     return true;
   }
 
-  const firstHextet = hostname.split(':').find(Boolean);
+  if (
+    hextets.slice(0, 5).every((value) => value === 0) &&
+    hextets[5] === 0xffff
+  ) {
+    const octets = [
+      (hextets[6] >> 8) & 0xff,
+      hextets[6] & 0xff,
+      (hextets[7] >> 8) & 0xff,
+      hextets[7] & 0xff,
+    ];
 
-  if (!firstHextet) {
-    return false;
+    return isPrivateIpv4Octets(octets);
   }
 
-  const firstValue = Number.parseInt(firstHextet, 16);
-
-  if (!Number.isInteger(firstValue)) {
-    return false;
-  }
+  const firstValue = hextets[0];
 
   return (firstValue & 0xfe00) === 0xfc00 || (firstValue & 0xffc0) === 0xfe80;
+}
+
+function parseIpv6Hextets(hostname: string): number[] | undefined {
+  if (!hostname.includes(':')) {
+    return undefined;
+  }
+
+  const halves = hostname.split('::');
+
+  if (halves.length > 2) {
+    return undefined;
+  }
+
+  const left = parseIpv6Side(halves[0], halves.length === 1);
+
+  if (!left) {
+    return undefined;
+  }
+
+  if (halves.length === 1) {
+    return left.length === 8 ? left : undefined;
+  }
+
+  const right = parseIpv6Side(halves[1], true);
+
+  if (!right) {
+    return undefined;
+  }
+
+  const missingCount = 8 - (left.length + right.length);
+
+  if (missingCount < 1) {
+    return undefined;
+  }
+
+  return [...left, ...Array<number>(missingCount).fill(0), ...right];
+}
+
+function parseIpv6Side(
+  side: string,
+  allowIpv4Tail: boolean,
+): number[] | undefined {
+  if (!side) {
+    return [];
+  }
+
+  const parts = side.split(':');
+  const values: number[] = [];
+
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+
+    if (allowIpv4Tail && index === parts.length - 1 && part.includes('.')) {
+      const octets = parseIpv4Octets(part);
+
+      if (!octets) {
+        return undefined;
+      }
+
+      values.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      continue;
+    }
+
+    if (!/^[0-9a-f]{1,4}$/u.test(part)) {
+      return undefined;
+    }
+
+    values.push(Number.parseInt(part, 16));
+  }
+
+  return values;
 }
 
 function getErrorMessage(error: unknown): string {

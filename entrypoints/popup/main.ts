@@ -198,6 +198,10 @@ async function randomizeHash(): Promise<void> {
       ...savedSettings,
       hashSalt: response.hashSalt,
     });
+    elements.sessionId.textContent = createSessionContext(
+      currentCookieStoreId,
+      savedSettings,
+    ).session;
     renderTemplateValues(currentCookieStoreId, collectSettings());
     setMessage('Hash randomized.', 'success');
   } catch (error) {
@@ -242,6 +246,8 @@ function renderStatus(
     elements.sessionTemplate.value = settings.sessionTemplate;
   }
 
+  elements.cookieStoreId.textContent = status.cookieStoreId;
+  elements.sessionId.textContent = status.sessionId;
   renderTemplateValues(status.cookieStoreId, collectSettings());
   document.body.dataset.enabled = status.enabled ? 'true' : 'false';
 }
@@ -252,8 +258,6 @@ function renderTemplateValues(
 ): void {
   const context = createSessionContext(cookieStoreId, settings);
 
-  elements.cookieStoreId.textContent = context.cookieStoreId;
-  elements.sessionId.textContent = context.session;
   elements.sessionPreview.textContent = context.session;
   elements.templateContainerId.textContent = context.containerId;
   elements.templateCookieStoreId.textContent = context.cookieStoreId;

@@ -167,14 +167,10 @@ export function renderProxyTemplate(
 
 function renderSessionTemplate(
   sessionTemplate: string,
-  replacements: Record<string, string>,
+  replacements: Omit<SessionContext, 'session'>,
 ): string {
   const template = sessionTemplate.trim() || DEFAULT_SETTINGS.sessionTemplate;
-  const { session: _session, ...sessionTemplateReplacements } = replacements;
-  const rendered = replaceTemplateVariables(
-    template,
-    sessionTemplateReplacements,
-  );
+  const rendered = replaceTemplateVariables(template, replacements);
 
   return sanitizeSessionTokenPart(rendered).slice(0, 64) || replacements.hash;
 }

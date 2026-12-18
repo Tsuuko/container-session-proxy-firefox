@@ -460,6 +460,10 @@ function isPrivateIpv4(hostname: string): boolean {
 
   const [a, b] = octets;
 
+  if (a === undefined || b === undefined) {
+    return false;
+  }
+
   return (
     a === 0 ||
     a === 10 ||

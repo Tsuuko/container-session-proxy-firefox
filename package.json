@@ -17,8 +17,8 @@
     "postinstall": "wxt prepare"
   },
   "devDependencies": {
-    "oxfmt": "^0.58.0",
+    "oxfmt": "^0.83.0",
     "typescript": "^7.0.2",
-    "wxt": "^0.20.27"
+    "wxt": "^0.21.5"
   }
 }

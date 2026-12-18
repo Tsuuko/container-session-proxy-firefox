@@ -111,6 +111,7 @@ export default defineBackground(() => {
     }
 
     activeSettings = normalizeSettings(changes[STORAGE_KEY].newValue);
+    void applyPrivacySettings(activeSettings);
   });
 
   proxyApi.onRequest.addListener(handleProxyRequest, ALL_URLS_FILTER);
@@ -159,7 +160,13 @@ export default defineBackground(() => {
 });
 
 async function refreshSettings(): Promise<void> {
-  activeSettings = await loadSettings();
+  try {
+    activeSettings = await loadSettings();
+  } catch (error) {
+    console.warn('Failed to load settings:', getErrorMessage(error));
+    activeSettings = DEFAULT_SETTINGS;
+  }
+
   await applyPrivacySettings(activeSettings);
 }
 
@@ -415,12 +422,19 @@ async function applyPrivacySettings(settings: ProxySettings): Promise<void> {
     return;
   }
 
-  if (settings.disableWebRtc) {
-    await peerConnectionEnabled.set({ value: false });
-    return;
-  }
+  try {
+    if (settings.disableWebRtc) {
+      await peerConnectionEnabled.set({ value: false });
+      return;
+    }
 
-  await peerConnectionEnabled.clear({});
+    await peerConnectionEnabled.clear({});
+  } catch (error) {
+    console.warn(
+      'Failed to apply WebRTC privacy setting:',
+      getErrorMessage(error),
+    );
+  }
 }
 
 async function openIpCheckSite(): Promise<void> {
